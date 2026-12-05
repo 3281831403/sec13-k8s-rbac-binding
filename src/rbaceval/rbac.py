@@ -204,6 +204,8 @@ def parse_role(document):
     if "aggregationRule" in document:
         if kind != "ClusterRole":
             raise ValueError(ERROR)
+        if rules:
+            raise ValueError(ERROR)
         body = document["aggregationRule"]
         if not isinstance(body, dict) or set(body) != {"clusterRoleSelectors"}:
             raise ValueError(ERROR)
@@ -302,7 +304,7 @@ def _selector_match(labels, selector):
         checks.append(labels.get(key) == value)
     for item in selector["matchExpressions"]:
         checks.append(_expression_match(labels, item))
-    return any(checks)
+    return all(checks)
 
 
 def _rule_key(rule):
@@ -336,7 +338,7 @@ def _resolve(role, catalog, visited, depth):
     if depth > MAX_DEPTH:
         raise ValueError(ERROR)
     if role["name"] in visited:
-        return _aggregated(role, [], [], "cycle")
+        raise ValueError(ERROR)
     if role["aggregation"] is None:
         return _aggregated(role, [dict(item) for item in role["rules"]], [], "direct")
     visited = visited | {role["name"]}
@@ -350,7 +352,7 @@ def _resolve(role, catalog, visited, depth):
                 if target["name"] not in selected:
                     selected.append(target["name"])
                 break
-    rules = [dict(item) for item in role["rules"]]
+    rules = []
     sources = []
     for name in sorted(selected):
         inner = _resolve(catalog[name], catalog, visited, depth + 1)
@@ -391,18 +393,18 @@ def resolve_subject(binding, request):
         else:
             if user["kind"] != "ServiceAccount" or subject["name"] != user["name"]:
                 continue
-            namespace = subject.get("namespace", "")
+            namespace = subject.get("namespace") or binding["namespace"]
             if namespace == user["namespace"]:
                 return True
     return False
 
 
 def _verbs_allow(rule, request):
-    return request["verb"] in rule["verbs"]
+    return WILDCARD in rule["verbs"] or request["verb"] in rule["verbs"]
 
 
 def _groups_allow(rule, request):
-    return request["group"] in rule["apiGroups"]
+    return WILDCARD in rule["apiGroups"] or request["group"] in rule["apiGroups"]
 
 
 def _resources_allow(rule, request):
@@ -411,7 +413,10 @@ def _resources_allow(rule, request):
 
 def _urls_allow(rule, url):
     for pattern in rule["nonResourceURLs"]:
-        if pattern == url:
+        if pattern.endswith(WILDCARD):
+            if url.startswith(pattern[:-1]):
+                return True
+        elif pattern == url:
             return True
     return False
 
@@ -430,6 +435,9 @@ def _rule_allows(rules, request):
             continue
         if not _groups_allow(rule, request) or not _resources_allow(rule, request):
             continue
+        names = rule["resourceNames"]
+        if names and request["name"] not in names:
+            continue
         return index
     return -1
 
@@ -439,6 +447,8 @@ def authorize(bindings, effective, request):
     if not isinstance(bindings, list) or not isinstance(effective, dict):
         raise ValueError(ERROR)
     for binding in sorted(bindings, key=lambda item: (item["kind"], item["name"])):
+        if binding["kind"] == "RoleBinding" and request["namespace"] != binding["namespace"]:
+            continue
         key = (
             binding["roleRef"]["kind"],
             binding["roleRef"]["name"],
